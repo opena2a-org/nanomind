@@ -948,6 +948,7 @@ describe('NanoMindDaemon /v1/infer request body cap', () => {
     CAP_PORT = await freePort();
     daemon = new NanoMindDaemon({
       httpPort: CAP_PORT,
+      ipcPath: join(SOCKET_DIR, 'cap.sock'),
       idleUnloadSeconds: 60,
       engine: stubEngine,
     });
