@@ -490,6 +490,7 @@ describe('NanoMindDaemon idle unload', () => {
     BASE = `http://127.0.0.1:${IDLE_PORT}`;
     daemon = new NanoMindDaemon({
       httpPort: IDLE_PORT,
+      ipcPath: join(SOCKET_DIR, 'idle.sock'),
       idleUnloadSeconds: 0.2,
       engine: stubEngine,
     });
@@ -581,6 +582,7 @@ describe('NanoMindDaemon idle timer with an engine that cannot unload', () => {
     const port = await freePort();
     const daemon = new NanoMindDaemon({
       httpPort: port,
+      ipcPath: join(SOCKET_DIR, 'resident.sock'),
       idleUnloadSeconds: 0.1,
       engine: {
         ensureReady: async () => {},
@@ -1478,10 +1480,12 @@ describe('NanoMindDaemon.infer() direct inference', () => {
     return { engine, release };
   }
 
-  // None of these daemons is started unless a test starts it itself.
+  // None of these daemons is started unless a test starts it itself. One
+  // that is started binds its own socket in SOCKET_DIR, never the default path.
   const daemons: NanoMindDaemon[] = [];
   function daemonWith(engine: DaemonEngine, config: Partial<DaemonConfig> = {}): NanoMindDaemon {
-    const daemon = new NanoMindDaemon({ ...config, engine });
+    const ipcPath = join(SOCKET_DIR, `with-${daemons.length}.sock`);
+    const daemon = new NanoMindDaemon({ ipcPath, ...config, engine });
     daemons.push(daemon);
     return daemon;
   }
