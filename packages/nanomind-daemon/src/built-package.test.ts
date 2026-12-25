@@ -56,6 +56,14 @@ describe('@nanomind/daemon entry point', { skip: !ENTRY_BUILT && 'dist/ is not b
 // The build is CommonJS. A require() of an ES module from it needs
 // require(esm), which this flag turns off, as it is off on Node releases
 // that do not enable it by default.
+// Keeps `nanomind-daemon start` off the default /tmp/nanomind.sock, which a
+// locally running daemon may own and which some machines do not let a test
+// write: the socket goes in the test's own temporary directory. On Windows
+// the default is a named pipe and is left as it is.
+function ownSocket(dir: string): Record<string, string> {
+  return process.platform === 'win32' ? {} : { NANOMIND_IPC_PATH: join(dir, 'd.sock') };
+}
+
 describe('built package on a Node runtime without require(esm)', { skip: !CLI_BUILT && 'dist/ is not built' }, () => {
   let home: string;
 
@@ -69,7 +77,7 @@ describe('built package on a Node runtime without require(esm)', { skip: !CLI_BU
 
   function runWithoutRequireEsm(args: string[], env: Record<string, string> = {}) {
     return spawnSync(process.execPath, ['--no-experimental-require-module', ...args], {
-      env: { PATH: process.env.PATH ?? '', HOME: home, USERPROFILE: home, ...env },
+      env: { PATH: process.env.PATH ?? '', HOME: home, USERPROFILE: home, ...ownSocket(home), ...env },
       encoding: 'utf-8',
       timeout: 60_000,
     });
@@ -118,7 +126,7 @@ describe('nanomind-daemon start: model directory', { skip: !CLI_BUILT && 'dist/ 
   // exits before binding a port and names the directory it looked in.
   function startWithoutModel(env: Record<string, string>) {
     return spawnSync(process.execPath, [CLI, 'start', '--no-download'], {
-      env: { PATH: process.env.PATH ?? '', HOME: home, USERPROFILE: home, ...env },
+      env: { PATH: process.env.PATH ?? '', HOME: home, USERPROFILE: home, ...ownSocket(home), ...env },
       encoding: 'utf-8',
       timeout: 60_000,
     });
@@ -197,7 +205,7 @@ describe('nanomind-daemon start: model download refused on every address', { ski
 
   it('prints why the download failed on the download line and the Fatal line', () => {
     const run = spawnSync(process.execPath, ['--require', preload, CLI, 'start'], {
-      env: { PATH: process.env.PATH ?? '', HOME: dir, USERPROFILE: dir, NANOMIND_MODEL_DIR: join(dir, 'models') },
+      env: { PATH: process.env.PATH ?? '', HOME: dir, USERPROFILE: dir, NANOMIND_MODEL_DIR: join(dir, 'models'), ...ownSocket(dir) },
       encoding: 'utf-8',
       timeout: 60_000,
     });
