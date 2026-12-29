@@ -15,7 +15,7 @@
   "dependencies": {
     "@nanomind/engine": "*",
     "@nanomind/router": "*",
-    "onnxruntime-node": "1.24.3"
+    "onnxruntime-node": "1.31.1"
   },
   "devDependencies": {
     "@types/node": "^25.5.0",

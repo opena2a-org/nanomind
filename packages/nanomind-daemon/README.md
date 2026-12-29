@@ -388,6 +388,7 @@ a boolean first.
 - Request size capped at 1MB (1,048,576 bytes). A larger `/v1/infer` body gets HTTP 413 with `error: "request_too_large"` and is never parsed.
 - Rate limited to 100 requests/second per client address by default; `rateLimitPerSecond` sets another rate. The limit counts every route except `GET /health`, `GET /health/ready` and `GET /v1/status`. Those three answer from memory and are not limited, so a health probe keeps answering while another client on its address is over the limit. The limit is a token bucket, so an idle client can send up to `rateLimitPerSecond` requests at once. A request over the limit is answered with HTTP 429 `rate_limited`; see [Retrying a 429](#retrying-a-429). The daemon listens on loopback only, so local callers that connect from the same address share one bucket, and callers on the Unix socket share one bucket. `daemon.infer()` called in-process is not rate limited.
 - At most `maxConcurrent` (default 4) inference requests run at the same time. A `/v1/infer` request beyond that is answered with HTTP 429 `queue_full`.
+- The telemetry client that `onnxruntime-node` carries is switched off: the process that loads the runtime sets `ORT_DISABLE_TELEMETRY=1` before the runtime loads, when the variable is unset or empty. Start the daemon with `ORT_DISABLE_TELEMETRY=0` to leave the runtime's telemetry on.
 - No credentials in memory after model load.
 
 ## License

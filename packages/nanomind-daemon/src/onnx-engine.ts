@@ -32,6 +32,8 @@
  * a tampered or stale model.
  */
 
+// First, so the runtime's telemetry is switched off before the runtime loads.
+import './runtime-telemetry.ts';
 import { existsSync, createReadStream, createWriteStream } from 'node:fs';
 import { readFile, stat, mkdir, rename, unlink } from 'node:fs/promises';
 import { join } from 'node:path';
