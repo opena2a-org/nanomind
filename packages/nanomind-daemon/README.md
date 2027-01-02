@@ -270,10 +270,55 @@ A retrain to v0.6.0 with broader corpus coverage is tracked separately. The 5-va
 | Option | Default | Description |
 |--------|---------|-------------|
 | `httpPort` | `47200` | HTTP server port |
+| `httpHost` | `127.0.0.1` | IP address the HTTP server listens on; the CLI reads `NANOMIND_LISTEN_HOST`. See [Listen address](#listen-address) |
 | `ipcPath` | `/tmp/nanomind.sock` (`\\.\pipe\nanomind` on Windows) | Unix socket path, mode 0600; serves the same routes as HTTP |
 | `maxConcurrent` | `4` | Max concurrent inference requests |
 | `idleUnloadSeconds` | `300` | Release the model (end its child process) after N seconds without a request; the next request reloads it |
 | `rateLimitPerSecond` | `100` | Requests per second each client address may make before it is answered 429 `rate_limited`; an idle client can send up to this many at once. See [Security](#security). A value that is not a finite number of at least 1 makes the constructor throw a `RangeError` |
+
+### Listen address
+
+The daemon listens on `127.0.0.1`, which only this machine reaches. `NANOMIND_LISTEN_HOST` makes `nanomind-daemon start` listen on another address, for a daemon in a container of its own:
+
+```bash
+NANOMIND_LISTEN_HOST=0.0.0.0 nanomind-daemon start
+```
+
+- The value is one IPv4 or IPv6 address. Unset or empty means `127.0.0.1`. For anything else, such as a host name, an address with a port or a space, the daemon prints one `Fatal:` line, exits 1 and opens no port.
+- The daemon has no sign-in: whoever reaches the port can use it. Put an address that is not loopback on a private network only. The daemon prints one warning line on stderr when it listens on such an address.
+- `nanomind-daemon status` asks `127.0.0.1`, so it finds a daemon that listens there or on `0.0.0.0`, and not one that listens on a single other address.
+
+## Container image
+
+`Dockerfile` in this directory builds an image with the daemon and its model files inside. Build it from the root of the repository:
+
+```bash
+docker build -f packages/nanomind-daemon/Dockerfile -t nanomind-daemon .
+```
+
+The build downloads the three [model files](#model-files) with the daemon's own SHA-256 check, and a file that does not match fails the build. The image starts the daemon with `--no-download`, so a start needs no internet access, and the daemon checks the three hashes again each time it loads the model.
+
+Run it with a read-only root file system, on a private network that the client's container joins too:
+
+```bash
+docker network create --internal nanomind
+docker run -d --name nanomind-daemon --network nanomind --read-only \
+  --tmpfs /home/node/.nanomind:uid=1000,gid=1000,mode=0700 \
+  --tmpfs /run/nanomind:uid=1000,gid=1000,mode=0700 \
+  --cap-drop ALL --security-opt no-new-privileges \
+  nanomind-daemon
+```
+
+A container on that network reaches the daemon at `http://nanomind-daemon:47200`. The image sets `NANOMIND_LISTEN_HOST=0.0.0.0` and the daemon has no sign-in, so do not publish the port with `-p` and do not put the container on a network that others share.
+
+| In the image | Value |
+|---|---|
+| User | `1000:1000` (`node`), not root |
+| Folders the daemon writes, both in memory in the command above | `/home/node/.nanomind` (PID file) and `/run/nanomind` (Unix socket) |
+| Model files, read-only | `/opt/nanomind/models` (`NANOMIND_MODEL_DIR`) |
+| Health check | `GET /health/ready` on `127.0.0.1` inside the container |
+
+`scripts/image-check.sh` builds the image for the machine it runs on and checks it: the user, the read-only file system, a start without a network, a start after a hard stop, the three hashes and the health check. It prints the size of the image and the time to ready, and pushes nothing.
 
 ## Programmatic Usage
 
@@ -382,11 +427,11 @@ a boolean first.
 
 ## Security
 
-- Binds to `127.0.0.1` only (no external access).
+- Listens on `127.0.0.1` only (no external access), unless `httpHost` or `NANOMIND_LISTEN_HOST` names another address. The daemon has no sign-in, so such an address belongs on a private network; see [Listen address](#listen-address).
 - The Unix socket at `ipcPath` is created with mode 0600: only the user running the daemon can connect to it.
 - Model files SHA-256 verified on load against canonical hashes recorded in `nanomind-models.json` (v0.5.0). Mismatch fails the daemon hard rather than silently running a tampered or stale model.
 - Request size capped at 1MB (1,048,576 bytes). A larger `/v1/infer` body gets HTTP 413 with `error: "request_too_large"` and is never parsed.
-- Rate limited to 100 requests/second per client address by default; `rateLimitPerSecond` sets another rate. The limit counts every route except `GET /health`, `GET /health/ready` and `GET /v1/status`. Those three answer from memory and are not limited, so a health probe keeps answering while another client on its address is over the limit. The limit is a token bucket, so an idle client can send up to `rateLimitPerSecond` requests at once. A request over the limit is answered with HTTP 429 `rate_limited`; see [Retrying a 429](#retrying-a-429). The daemon listens on loopback only, so local callers that connect from the same address share one bucket, and callers on the Unix socket share one bucket. `daemon.infer()` called in-process is not rate limited.
+- Rate limited to 100 requests/second per client address by default; `rateLimitPerSecond` sets another rate. The limit counts every route except `GET /health`, `GET /health/ready` and `GET /v1/status`. Those three answer from memory and are not limited, so a health probe keeps answering while another client on its address is over the limit. The limit is a token bucket, so an idle client can send up to `rateLimitPerSecond` requests at once. A request over the limit is answered with HTTP 429 `rate_limited`; see [Retrying a 429](#retrying-a-429). By default the daemon listens on loopback only, so local callers that connect from the same address share one bucket, and callers on the Unix socket share one bucket. `daemon.infer()` called in-process is not rate limited.
 - At most `maxConcurrent` (default 4) inference requests run at the same time. A `/v1/infer` request beyond that is answered with HTTP 429 `queue_full`.
 - The telemetry client that `onnxruntime-node` carries is switched off: the process that loads the runtime sets `ORT_DISABLE_TELEMETRY=1` before the runtime loads, when the variable is unset or empty. Start the daemon with `ORT_DISABLE_TELEMETRY=0` to leave the runtime's telemetry on.
 - No credentials in memory after model load.

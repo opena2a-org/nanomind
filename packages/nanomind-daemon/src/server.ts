@@ -1,5 +1,5 @@
 import { createServer, IncomingMessage, ServerResponse } from 'node:http';
-import { connect } from 'node:net';
+import { BlockList, connect, isIP } from 'node:net';
 import { chmodSync, lstatSync, unlinkSync } from 'node:fs';
 import { classifyIntent } from '@nanomind/router';
 import { EventEmitter } from 'node:events';
@@ -38,6 +38,13 @@ export interface DaemonEngine {
 
 export interface DaemonConfig {
   httpPort: number;
+  /**
+   * IP address the HTTP server listens on (default 127.0.0.1, this machine
+   * only). Anything that is not an IPv4 or IPv6 address makes start() reject.
+   * The daemon has no sign-in, so an address that is not loopback belongs on
+   * a private network.
+   */
+  httpHost: string;
   ipcPath: string;
   maxConcurrent: number;
   idleUnloadSeconds: number;
@@ -160,9 +167,9 @@ export const RATE_LIMIT_PER_SECOND = 100;
 const RATE_LIMIT_EXEMPT_ROUTES = new Set(['GET /health', 'GET /health/ready', 'GET /v1/status']);
 
 /**
- * Most client addresses the rate limiter keeps a bucket for. The daemon binds
- * to loopback, but a local client can pick any 127.0.0.0/8 source address, so
- * the table is bounded: addresses past the bound share one bucket.
+ * Most client addresses the rate limiter keeps a bucket for. Even on loopback
+ * a local client can pick any 127.0.0.0/8 source address, so the table is
+ * bounded: addresses past the bound share one bucket.
  */
 const RATE_LIMIT_MAX_CLIENTS = 1024;
 
@@ -261,6 +268,7 @@ function errorBody(error: string, message: string, fields: Record<string, unknow
 
 export const DEFAULT_CONFIG: DaemonConfig = {
   httpPort: 47200,
+  httpHost: '127.0.0.1',
   ipcPath: process.platform === 'win32'
     ? '\\\\.\\pipe\\nanomind'
     : '/tmp/nanomind.sock',  // /var/run requires root; /tmp is accessible
@@ -277,6 +285,18 @@ export const DEFAULT_CONFIG: DaemonConfig = {
 export interface RefusalCounts {
   rateLimited: number;
   queueFull: number;
+}
+
+const LOOPBACK = new BlockList();
+LOOPBACK.addSubnet('127.0.0.0', 8, 'ipv4');
+LOOPBACK.addAddress('::1', 'ipv6');
+
+/** Whether `address`, an IP address, is reachable from this machine only. */
+export function isLoopbackAddress(address: string): boolean {
+  // BlockList does not take the zone of an address such as fe80::1%eth0.
+  const [ip] = address.split('%');
+  const family = isIP(ip);
+  return family !== 0 && LOOPBACK.check(ip, family === 4 ? 'ipv4' : 'ipv6');
 }
 
 export class NanoMindDaemon extends EventEmitter {
@@ -318,6 +338,13 @@ export class NanoMindDaemon extends EventEmitter {
   }
 
   async start(): Promise<void> {
+    // listen() resolves a name through DNS and takes an empty host as every
+    // address, so only an IP address gets that far.
+    const { httpHost } = this.config;
+    if (isIP(httpHost) === 0) {
+      throw new TypeError(`httpHost (NANOMIND_LISTEN_HOST) must be an IP address, got ${JSON.stringify(httpHost)}`);
+    }
+
     // Eagerly resolve model artifacts BEFORE binding the HTTP listener.
     // This means `/health` never returns 200 when classification will
     // fail at first /v1/infer call. Previously the daemon would happily
@@ -338,13 +365,14 @@ export class NanoMindDaemon extends EventEmitter {
     const ipcServer = await this.listenIPC();
     this.ipcServer = ipcServer;
 
-    // Now safe to start the HTTP server on localhost only (non-routable).
-    // start() resolves once the port is bound. When it cannot be bound
-    // (another socket holds httpPort), start() closes the IPC socket and
-    // rejects with the listen error, again with nothing left listening.
+    // Now safe to start the HTTP server, on loopback unless httpHost names
+    // another address. start() resolves once the port is bound. When it
+    // cannot be bound (another socket holds httpPort), start() closes the IPC
+    // socket and rejects with the listen error, again with nothing left
+    // listening.
     const httpServer = createServer((req, res) => this.handleHTTP(req, res));
     try {
-      await whenListening(httpServer, () => httpServer.listen(this.config.httpPort, '127.0.0.1'));
+      await whenListening(httpServer, () => httpServer.listen(this.config.httpPort, httpHost));
     } catch (err) {
       // Closing a Unix socket server also removes its socket file.
       ipcServer.close();
