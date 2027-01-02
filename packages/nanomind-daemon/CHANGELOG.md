@@ -35,6 +35,15 @@ The daemon now listens on `ipcPath` (default `/tmp/nanomind.sock`) as well as `1
 - `nanomind-daemon start` on a port another socket holds prints the listen error on one line, `Fatal: listen EADDRINUSE: address already in use 127.0.0.1:<port>`, in place of the stack trace, exits 1, writes no PID file and leaves no socket file at `NANOMIND_IPC_PATH`.
 - New tests: three in `src/server.test.ts` for the `start()` cases above, and one in `src/built-package.test.ts` that runs the built `nanomind-daemon start` on a held port and skips until `npm run build` has written `dist/`. Both suites skip on Windows, where `ipcPath` is a named pipe.
 
+### Container image and `NANOMIND_LISTEN_HOST`
+
+The daemon listened on the fixed address `127.0.0.1`, which another container cannot reach.
+
+- `NANOMIND_LISTEN_HOST` (`httpHost` in `DaemonConfig`) names the IP address the HTTP server listens on. The default is still `127.0.0.1`, also for an empty value. A value that is not an IP address makes `start()` reject before the model loads, and `nanomind-daemon start` exits 1 with no port open.
+- On an address that is not loopback, `nanomind-daemon start` prints one line on stderr: the daemon has no sign-in and belongs on a private network. The "started on" line names the address the daemon listens on.
+- A PID file that holds the daemon's own process number is stale and is replaced. In a container the daemon is process 1 at every start, so after a hard stop it found its own number in the file and refused to start. Another live process still stops the start.
+- `Dockerfile` builds an image with the model files inside that runs as a plain user and starts without network access, and `scripts/image-check.sh` builds and checks it. See "Container image" in the README.
+
 ### `skipIntegrityCheck` is honored only for the boolean `true` (#234)
 
 `OnnxEngine` read `skipIntegrityCheck` by truthiness. With `NODE_ENV` unset, the strings `'false'`, `'true'` and `'no'`, the number `1` and an object each turned off both SHA-256 checks: of the model files on load, and of a downloaded file before it is renamed into place. A download that did not match its pinned SHA-256 was renamed into place, and `ensureReady()` handed files that did not match the pinned hashes to onnxruntime. A setting read from an environment variable is a string, and the string `'false'` turned both checks off.

@@ -4,6 +4,7 @@ import { spawnSync } from 'node:child_process';
 import { once } from 'node:events';
 import { existsSync, lstatSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { request } from 'node:http';
+import type { Server } from 'node:http';
 import { createRequire } from 'node:module';
 import { createServer as createNetServer, connect } from 'node:net';
 import type { AddressInfo } from 'node:net';
@@ -11,7 +12,7 @@ import { join } from 'node:path';
 import { homedir, tmpdir } from 'node:os';
 import { fileURLToPath } from 'node:url';
 import { classifyIntent } from '@nanomind/router';
-import { ABSTAIN_CONFIDENCE_FLOOR, DEFAULT_CONFIG, NanoMindDaemon, InferRequestError, TokenBucketRateLimiter } from './server.ts';
+import { ABSTAIN_CONFIDENCE_FLOOR, DEFAULT_CONFIG, NanoMindDaemon, InferRequestError, TokenBucketRateLimiter, isLoopbackAddress } from './server.ts';
 import type { DaemonConfig, DaemonEngine, InferRequest } from './server.ts';
 import { OnnxEngine } from './onnx-engine.ts';
 
@@ -884,6 +885,65 @@ describe('NanoMindDaemon.start() and the HTTP port', {
       assert.ok(!existsSync(path), 'start() left the socket file it bound');
     } finally {
       await daemon.stop();
+    }
+  });
+
+  // The address the operating system reports for the daemon's HTTP listener.
+  const boundAddress = (daemon: NanoMindDaemon): string =>
+    ((daemon as unknown as { httpServer: Server }).httpServer.address() as AddressInfo).address;
+
+  it('listens on 127.0.0.1 when httpHost is not set', async () => {
+    assert.strictEqual(DEFAULT_CONFIG.httpHost, '127.0.0.1');
+    const daemon = new NanoMindDaemon({ httpPort: await freePort(), ipcPath: join(SOCKET_DIR, 'host-default.sock'), engine: stubEngine });
+    await daemon.start();
+    try {
+      assert.strictEqual(boundAddress(daemon), '127.0.0.1');
+    } finally {
+      await daemon.stop();
+    }
+  });
+
+  it('listens on the address httpHost names', async () => {
+    const port = await freePort();
+    const daemon = new NanoMindDaemon({ httpPort: port, httpHost: '0.0.0.0', ipcPath: join(SOCKET_DIR, 'host-set.sock'), engine: stubEngine });
+    await daemon.start();
+    try {
+      assert.strictEqual(boundAddress(daemon), '0.0.0.0');
+      assert.strictEqual((await fetch(`http://127.0.0.1:${port}/health/ready`)).status, 200);
+    } finally {
+      await daemon.stop();
+    }
+  });
+
+  it('rejects an httpHost that is not an IP address before the model loads, with nothing listening', async () => {
+    const path = join(SOCKET_DIR, 'host-bad.sock');
+    for (const httpHost of ['localhost', '', ' ', ' 127.0.0.1', '127.1', '0.0.0.0:47200', '[::1]', '256.0.0.1']) {
+      const port = await freePort();
+      let loads = 0;
+      const daemon = new NanoMindDaemon({
+        httpPort: port,
+        httpHost,
+        ipcPath: path,
+        engine: { ...stubEngine, ensureReady: async () => { loads++; } },
+      });
+      try {
+        await assert.rejects(daemon.start(), { name: 'TypeError', message: /must be an IP address/ }, JSON.stringify(httpHost));
+        assert.strictEqual(loads, 0, 'the model was loaded for an address that is refused');
+        assert.strictEqual(daemon.getStatus().running, false);
+        assert.ok(!existsSync(path), 'start() left a socket file');
+        await assert.rejects(fetch(`http://127.0.0.1:${port}/health`), 'the port answers');
+      } finally {
+        await daemon.stop();
+      }
+    }
+  });
+
+  it('tells a loopback address from any other', () => {
+    for (const address of ['127.0.0.1', '127.8.8.8', '::1', '0:0:0:0:0:0:0:1', '::ffff:127.0.0.1']) {
+      assert.strictEqual(isLoopbackAddress(address), true, address);
+    }
+    for (const address of ['0.0.0.0', '::', '10.0.0.5', '::ffff:10.0.0.5', 'fe80::1%eth0']) {
+      assert.strictEqual(isLoopbackAddress(address), false, address);
     }
   });
 });

@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 
-import { NanoMindDaemon, DEFAULT_CONFIG } from './server.js';
+import { NanoMindDaemon, DEFAULT_CONFIG, isLoopbackAddress } from './server.js';
 import { OnnxProcessEngine } from './onnx-process-engine.js';
 import { errorMessage } from './error-message.js';
 import { existsSync, readFileSync, writeFileSync, rmSync, unlinkSync, mkdirSync } from 'node:fs';
@@ -49,16 +49,24 @@ async function startDaemon(): Promise<void> {
   if (existsSync(PID_FILE)) {
     const pid = parseInt(readFileSync(PID_FILE, 'utf-8').trim(), 10);
     try {
-      process.kill(pid, 0); // Check if process exists
-      console.error(`Daemon already running (PID ${pid}). Use 'stop' first.`);
-      process.exit(1);
+      // This process's own number was written by an earlier daemon: in a
+      // container the daemon is process 1 at every start.
+      if (pid !== process.pid) {
+        process.kill(pid, 0); // Check if process exists
+        console.error(`Daemon already running (PID ${pid}). Use 'stop' first.`);
+        process.exit(1);
+      }
     } catch {
-      // Stale PID file, clean up
-      unlinkSync(PID_FILE);
+      // No such process
     }
+    // Stale PID file, clean up
+    unlinkSync(PID_FILE);
   }
 
   const port = parseInt(process.env['NANOMIND_PORT'] ?? String(DEFAULT_CONFIG.httpPort), 10);
+  // An IP address. An empty value counts as unset; start() rejects any other
+  // value that is not an address.
+  const httpHost = process.env['NANOMIND_LISTEN_HOST'] || DEFAULT_CONFIG.httpHost;
   const ipcPath = process.env['NANOMIND_IPC_PATH'] || DEFAULT_CONFIG.ipcPath;
   const idleSeconds = parseInt(process.env['MODEL_IDLE_UNLOAD_SECONDS'] ?? String(DEFAULT_CONFIG.idleUnloadSeconds), 10);
 
@@ -77,6 +85,7 @@ async function startDaemon(): Promise<void> {
 
   const daemon = new NanoMindDaemon({
     httpPort: port,
+    httpHost,
     ipcPath,
     idleUnloadSeconds: idleSeconds,
     engine: new OnnxProcessEngine({ noAutoDownload, modelDir }),
@@ -87,7 +96,11 @@ async function startDaemon(): Promise<void> {
     mkdirSync(STATE_DIR, { recursive: true });
     writeFileSync(PID_FILE, String(process.pid));
 
-    console.log(`NanoMind daemon started on http://127.0.0.1:${port}`);
+    const urlHost = httpHost.includes(':') ? `[${httpHost}]` : httpHost;
+    console.log(`NanoMind daemon started on http://${urlHost}:${port}`);
+    if (!isLoopbackAddress(httpHost)) {
+      console.error(`Warning: listening on ${httpHost}, which is not loopback. The daemon has no sign-in: keep it on a private network.`);
+    }
     console.log(`Unix socket: ${ipcPath}`);
     console.log(`PID: ${process.pid}`);
     console.log(`Model idle unload: ${idleSeconds}s`);

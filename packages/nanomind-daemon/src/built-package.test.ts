@@ -1,8 +1,8 @@
 import { describe, it, before, after } from 'node:test';
 import assert from 'node:assert';
-import { execFile, spawnSync } from 'node:child_process';
+import { execFile, spawn, spawnSync } from 'node:child_process';
 import { once } from 'node:events';
-import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:http';
 import { createRequire } from 'node:module';
 import type { AddressInfo } from 'node:net';
@@ -268,6 +268,141 @@ describe('nanomind-daemon start: HTTP port held by another socket', {
     assert.strictEqual(run.stderr, `Fatal: listen EADDRINUSE: address already in use 127.0.0.1:${port}\n`);
     assert.ok(!existsSync(ipcPath), 'the CLI left a socket file at NANOMIND_IPC_PATH');
     assert.ok(!existsSync(join(dir, '.nanomind', 'daemon.pid')), 'the CLI wrote a PID file for a daemon that did not start');
+  });
+});
+
+describe('nanomind-daemon start: listen address and PID file', {
+  skip: (!CLI_BUILT && 'dist/ is not built') || (process.platform === 'win32' && 'a signal ends the daemon without its shutdown on Windows'),
+}, () => {
+  let dir: string;
+  let preload: string;
+  let pidFile: string;
+
+  before(() => {
+    dir = mkdtempSync(join(tmpdir(), 'nanomind-listen-'));
+    mkdirSync(join(dir, '.nanomind'));
+    pidFile = join(dir, '.nanomind', 'daemon.pid');
+    // Loaded before the CLI: the model counts as loaded, and with
+    // TEST_OWN_PID set the PID file holds the daemon's own process number, as
+    // a container's file does after a hard stop.
+    preload = join(dir, 'preload.cjs');
+    writeFileSync(
+      preload,
+      [
+        `const { OnnxProcessEngine } = require(${JSON.stringify(join(CLI, '..', 'onnx-process-engine.js'))});`,
+        'OnnxProcessEngine.prototype.ensureReady = async () => {};',
+        `if (process.env.TEST_OWN_PID) require('node:fs').writeFileSync(${JSON.stringify(pidFile)}, String(process.pid));`,
+        '',
+      ].join('\n'),
+    );
+  });
+
+  after(() => {
+    rmSync(dir, { recursive: true, force: true });
+  });
+
+  async function freePort(): Promise<number> {
+    const probe = createServer();
+    probe.listen(0, '127.0.0.1');
+    await once(probe, 'listening');
+    const { port } = probe.address() as AddressInfo;
+    probe.close();
+    await once(probe, 'close');
+    return port;
+  }
+
+  const environment = (port: number, env: Record<string, string>) => ({
+    PATH: process.env.PATH ?? '',
+    HOME: dir,
+    USERPROFILE: dir,
+    NANOMIND_PORT: String(port),
+    ...ownSocket(dir),
+    ...env,
+  });
+
+  // Starts the daemon, asks it for its readiness, stops it with SIGTERM and
+  // returns what it printed.
+  async function startAndStop(env: Record<string, string>) {
+    const port = await freePort();
+    const child = spawn(process.execPath, ['--require', preload, CLI, 'start'], {
+      env: environment(port, env),
+      stdio: ['ignore', 'pipe', 'pipe'],
+      timeout: 60_000,
+    });
+    let stdout = '';
+    let stderr = '';
+    const closed = once(child, 'close');
+    child.stderr.on('data', chunk => { stderr += chunk; });
+    await new Promise<void>((resolve, reject) => {
+      child.stdout.on('data', chunk => {
+        stdout += chunk;
+        if (stdout.includes('Max concurrent:')) resolve();
+      });
+      child.once('close', () => reject(new Error(`the daemon ended before it started:\n${stderr}`)));
+    });
+    let ready: number;
+    try {
+      ready = (await fetch(`http://127.0.0.1:${port}/health/ready`)).status;
+    } finally {
+      child.kill('SIGTERM');
+      await closed;
+    }
+    return { port, pid: child.pid, stdout, stderr, ready };
+  }
+
+  const startRefused = (port: number, env: Record<string, string>) =>
+    spawnSync(process.execPath, ['--require', preload, CLI, 'start'], {
+      env: environment(port, env),
+      encoding: 'utf-8',
+      timeout: 60_000,
+    });
+
+  it('listens on 127.0.0.1 and prints no warning when NANOMIND_LISTEN_HOST is unset or empty', async () => {
+    for (const env of [{}, { NANOMIND_LISTEN_HOST: '' }]) {
+      const run = await startAndStop(env);
+      assert.strictEqual(run.ready, 200);
+      assert.ok(run.stdout.split('\n').includes(`NanoMind daemon started on http://127.0.0.1:${run.port}`), run.stdout);
+      assert.strictEqual(run.stderr, '');
+    }
+  });
+
+  it('listens on the address NANOMIND_LISTEN_HOST names and prints one warning line on stderr', async () => {
+    const run = await startAndStop({ NANOMIND_LISTEN_HOST: '0.0.0.0' });
+    assert.strictEqual(run.ready, 200);
+    assert.ok(run.stdout.split('\n').includes(`NanoMind daemon started on http://0.0.0.0:${run.port}`), run.stdout);
+    assert.match(run.stderr, /^Warning: listening on 0\.0\.0\.0, [^\n]*no sign-in[^\n]*private network[^\n]*\n$/);
+  });
+
+  it('prints one Fatal line, exits 1 and leaves nothing behind for a value that is not an IP address', async () => {
+    const port = await freePort();
+    for (const host of ['localhost', ' ', '0.0.0.0:47200']) {
+      const run = startRefused(port, { NANOMIND_LISTEN_HOST: host });
+      assert.strictEqual(run.status, 1, run.stderr);
+      assert.strictEqual(run.stderr, `Fatal: httpHost (NANOMIND_LISTEN_HOST) must be an IP address, got ${JSON.stringify(host)}\n`);
+      assert.strictEqual(run.stdout, '');
+      assert.ok(!existsSync(join(dir, 'd.sock')), 'the CLI left a socket file');
+      assert.ok(!existsSync(pidFile), 'the CLI wrote a PID file');
+    }
+  });
+
+  it('starts when the PID file holds its own process number', async () => {
+    const run = await startAndStop({ TEST_OWN_PID: '1' });
+    assert.strictEqual(run.ready, 200);
+    assert.ok(run.stdout.includes(`PID: ${run.pid}\n`), run.stdout);
+    assert.strictEqual(run.stderr, '');
+    assert.ok(!existsSync(pidFile), 'SIGTERM removes the PID file');
+  });
+
+  it('refuses to start when the PID file holds another live process', async () => {
+    writeFileSync(pidFile, String(process.pid));
+    try {
+      const run = startRefused(await freePort(), {});
+      assert.strictEqual(run.status, 1, run.stderr);
+      assert.strictEqual(run.stderr, `Daemon already running (PID ${process.pid}). Use 'stop' first.\n`);
+      assert.strictEqual(readFileSync(pidFile, 'utf-8'), String(process.pid), 'the PID file is left as it was');
+    } finally {
+      rmSync(pidFile, { force: true });
+    }
   });
 });
 
